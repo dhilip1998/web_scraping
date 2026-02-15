@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""
+PC Refresh Scheduler — SharePoint CSV Export & Filter
+=====================================================
+Uses Playwright to:
+  1. Open the SharePoint "India GBS" list (PC Refresh Scheduler)
+  2. Click Export → Export to CSV
+  3. Download the CSV file
+  4. Filter rows where Schedule Date = today
+  5. Display filtered results (Bank ID, Existing PC Name, Schedule Date)
+
+Prerequisites:
+    pip install playwright pandas
+    playwright install chromium
+
+Usage:
+    python pc_refresh_export.py
+"""
+
+import os
+import sys
+import glob
+import time
+import pandas as pd
+from datetime import datetime, date
+from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
+
+# ── Configuration ────────────────────────────────────────────
+SHAREPOINT_URL = (
+    "https://standardcharteredbank.sharepoint.com/sites/pcrefreshscheduler"
+    "/Lists/india%20GBS/AllItems.aspx"
+    "?viewid=57e16f90-00f4-4b29-acec-d7dbd8f0e37f"
+)
+
+# Where to save the downloaded CSV
+DOWNLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads")
+
+# Columns to display in the final output
+DISPLAY_COLUMNS = ["Bank ID", "Existing PC Name", "Schedule Date"]
+
+
+# ═══════════════════════════════════════════════════════════════
+#  Step 1: Launch browser and export CSV from SharePoint
+# ═══════════════════════════════════════════════════════════════
+
+def export_csv_from_sharepoint() -> str:
+    """
+    Opens SharePoint in a browser, clicks Export → Export to CSV,
+    and returns the path to the downloaded CSV file.
+    """
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+
+    with sync_playwright() as p:
+        # Launch browser in headed mode so you can see what's happening
+        # and also to allow manual login if needed
+        browser = p.chromium.launch(
+            headless=False,
+            channel="msedge",  # Use Edge (pre-installed on corporate laptops)
+        )
+
+        context = browser.new_context(
+            accept_downloads=True,
+            # Use your existing browser profile for SSO/cookies
+            # Uncomment below if you want to use a persistent profile:
+            # storage_state="auth_state.json",
+        )
+
+        page = context.new_page()
+
+        # ── Navigate to SharePoint ──
+        print("=" * 60)
+        print("  PC Refresh Scheduler — CSV Export")
+        print("=" * 60)
+        print(f"\n📌 Opening SharePoint page...")
+        print(f"   {SHAREPOINT_URL}\n")
+
+        page.goto(SHAREPOINT_URL, wait_until="domcontentloaded", timeout=120000)
+
+        # ── Wait for login (if required) ──
+        # Corporate SharePoint usually triggers SSO/Azure AD login
+        # We wait up to 120 seconds for the user to complete login
+        print("⏳ Waiting for SharePoint to load...")
+        print("   (If prompted, please log in manually in the browser window)\n")
+
+        # Wait for the list page to load — look for the Export button
+        try:
+            page.wait_for_selector(
+                'button[data-automationid="exportListToCSVCommand"], '
+                'button:has-text("Export"), '
+                'span:has-text("Export")',
+                timeout=120000,
+            )
+            print("✓ SharePoint list loaded successfully!\n")
+        except PlaywrightTimeout:
+            # Maybe the user needs more time to log in
+            print("⚠ Page is still loading. Waiting 60 more seconds...")
+            page.wait_for_timeout(60000)
+
+        # ── Click the Export dropdown ──
+        print("📥 Clicking 'Export' button...")
+
+        # The Export button in SharePoint command bar
+        export_btn = page.locator(
+            'button[name="Export"], '
+            'button:has-text("Export"), '
+            'span:has-text("Export")'
+        ).first
+
+        export_btn.click()
+        page.wait_for_timeout(2000)  # Wait for the dropdown menu to appear
+
+        # ── Click "Export to CSV" ──
+        print("📥 Clicking 'Export to CSV'...")
+
+        # Use the data-automationid from the screenshot
+        csv_btn = page.locator(
+            'button[data-automationid="exportListToCSVCommand"], '
+            'span:has-text("Export to CSV")'
+        ).first
+
+        # Start waiting for download BEFORE clicking
+        with page.expect_download(timeout=60000) as download_info:
+            csv_btn.click()
+
+        download = download_info.value
+
+        # Save the downloaded file
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        csv_filename = f"india_gbs_export_{timestamp}.csv"
+        csv_path = os.path.join(DOWNLOAD_DIR, csv_filename)
+        download.save_as(csv_path)
+
+        print(f"✓ CSV downloaded: {csv_path}\n")
+
+        browser.close()
+
+    return csv_path
+
+
+# ═══════════════════════════════════════════════════════════════
+#  Step 2: Read CSV and filter by today's date
+# ═══════════════════════════════════════════════════════════════
+
+def filter_todays_entries(csv_path: str) -> pd.DataFrame:
+    """
+    Reads the CSV file and filters rows where 'Schedule Date' = today.
+    Returns a DataFrame with only the relevant columns.
+    """
+    print("📂 Reading CSV file...")
+
+    df = pd.read_csv(csv_path)
+    print(f"   Total rows in CSV: {len(df)}")
+    print(f"   Columns: {list(df.columns)}\n")
+
+    # ── Parse the Schedule Date column ──
+    # SharePoint CSV dates can come in various formats
+    # Try multiple formats to be safe
+    if "Schedule Date" not in df.columns:
+        # Try case-insensitive match
+        date_col = None
+        for col in df.columns:
+            if "schedule" in col.lower() and "date" in col.lower():
+                date_col = col
+                break
+        if date_col is None:
+            print("ERROR: Could not find 'Schedule Date' column!")
+            print(f"  Available columns: {list(df.columns)}")
+            sys.exit(1)
+    else:
+        date_col = "Schedule Date"
+
+    # Convert to datetime
+    df[date_col] = pd.to_datetime(df[date_col], errors="coerce", dayfirst=True)
+
+    # ── Filter for today ──
+    today = date.today()
+    print(f"📅 Filtering for today's date: {today.strftime('%d/%m/%Y')}\n")
+
+    mask = df[date_col].dt.date == today
+    filtered = df.loc[mask].copy()
+
+    print(f"✓ Found {len(filtered)} entries scheduled for today.\n")
+
+    return filtered
+
+
+def display_results(df: pd.DataFrame):
+    """Pretty-print the filtered results."""
+    if df.empty:
+        print("=" * 60)
+        print("  ℹ No entries found for today's date.")
+        print("=" * 60)
+        return
+
+    # Select only the columns we care about
+    available_cols = [c for c in DISPLAY_COLUMNS if c in df.columns]
+
+    # Also show all columns if the specific ones aren't found
+    if not available_cols:
+        print("⚠ Display columns not found, showing all columns:")
+        available_cols = df.columns.tolist()
+
+    display_df = df[available_cols].reset_index(drop=True)
+    display_df.index = display_df.index + 1  # 1-based index
+
+    print("=" * 60)
+    print("  📋 Today's PC Refresh Schedule")
+    print(f"  Date: {date.today().strftime('%d/%m/%Y')}")
+    print("=" * 60)
+    print()
+    print(display_df.to_string(index=True))
+    print()
+    print(f"  Total entries: {len(display_df)}")
+    print("=" * 60)
+
+    # Also save filtered results to a new CSV
+    output_path = os.path.join(
+        DOWNLOAD_DIR,
+        f"todays_schedule_{date.today().strftime('%Y%m%d')}.csv"
+    )
+    display_df.to_csv(output_path, index=False)
+    print(f"\n💾 Filtered results saved to: {output_path}")
+
+
+# ═══════════════════════════════════════════════════════════════
+#  Main
+# ═══════════════════════════════════════════════════════════════
+
+def main():
+    print("\n")
+    print("╔══════════════════════════════════════════════════════╗")
+    print("║   PC Refresh Scheduler — Daily Export & Filter      ║")
+    print("╚══════════════════════════════════════════════════════╝")
+    print()
+
+    # Step 1: Export CSV from SharePoint
+    csv_path = export_csv_from_sharepoint()
+
+    # Step 2: Filter by today's date
+    filtered_df = filter_todays_entries(csv_path)
+
+    # Step 3: Display results
+    display_results(filtered_df)
+
+    print("\n✅ Done!\n")
+
+
+if __name__ == "__main__":
+    main()
